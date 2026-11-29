@@ -1,20 +1,68 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>CFBundleDisplayName</key><string>univulcal</string>
-<key>CFBundleExecutable</key><string>Monicon</string>
-<key>CFBundleIdentifier</key><string>com.twoyears.uvc</string>
-<key>CFBundleName</key><string>UVC读卡器</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
-<key>CFBundleVersion</key><string>1</string>
-<key>LSRequiresIPhoneOS</key><true/>
-<key>MinimumOSVersion</key><string>15.5</string>
-<key>NSCameraUsageDescription</key><string>Monicon uses the connected UVC capture card for video.</string>
-<key>NSMicrophoneUsageDescription</key><string>Monicon uses USB audio from the connected capture card.</string>
-<key>NSPhotoLibraryAddUsageDescription</key><string>Monicon saves screenshots and recordings from the capture card.</string>
-<key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
-<key>UIFileSharingEnabled</key><true/>
-<key>LSSupportsOpeningDocumentsInPlace</key><true/>
-<key>UILaunchScreen</key><dict><key>UIColorName</key><string>LaunchBackground</string></dict>
-</dict></plist>
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>univulcal</string>
+	<key>CFBundleExecutable</key>
+	<string>Monicon</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.twoyears.uvc</string>
+	<key>CFBundleName</key>
+	<string>UVC读卡器</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.2.0</string>
+	<key>CFBundleVersion</key>
+	<string>2</string>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>MinimumOSVersion</key>
+	<string>15.5</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Monicon uses the connected UVC capture card for video.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Monicon uses USB audio from the connected capture card.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Monicon saves screenshots and recordings from the capture card.</string>
+	<key>UIRequiredDeviceCapabilities</key>
+	<array>
+		<string>arm64</string>
+	</array>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+	<key>UILaunchScreen</key>
+	<dict>
+		<key>UIColorName</key>
+		<string>LaunchBackground</string>
+	</dict>
+	<key>CFBundleIconFiles</key>
+	<array>
+		<string>AppIcon76</string>
+		<string>AppIcon83.5</string>
+	</array>
+	<key>CFBundleIcons~ipad</key>
+	<dict>
+		<key>CFBundlePrimaryIcon</key>
+		<dict>
+			<key>CFBundleIconFiles</key>
+			<array>
+				<string>AppIcon76</string>
+				<string>AppIcon83.5</string>
+			</array>
+			<key>UIPrerenderedIcon</key>
+			<false/>
+		</dict>
+	</dict>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+</dict>
+</plist>

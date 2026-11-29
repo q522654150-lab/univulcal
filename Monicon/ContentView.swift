@@ -34,8 +34,8 @@ struct ContentView: View {
                         RoundedRectangle(cornerRadius: isFullscreen ? 0 : 18)
                             .fill(Color(red: 0.06, green: 0.07, blue: 0.09))
 
-                        if let directImage = capture.directImage {
-                            DirectImagePreview(image: directImage, mode: capture.displayMode)
+                        if capture.usesDirectUVC && capture.isRunning {
+                            DirectImagePreview(layer: capture.directPreviewLayer, mode: capture.displayMode)
                                 .clipShape(RoundedRectangle(cornerRadius: isFullscreen ? 0 : 14))
                                 .padding(isFullscreen ? 0 : 10)
                         } else if capture.isRunning {
@@ -73,6 +73,9 @@ struct ContentView: View {
                             Text(capture.status)
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
+                            if capture.isRunning {
+                                Text("显示 \(capture.actualFPS) FPS").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            }
                             if !capture.lastAction.isEmpty {
                                 Text(capture.lastAction)
                                     .font(.caption)
@@ -84,8 +87,8 @@ struct ContentView: View {
                                             onSingleTap: { capture.takeScreenshot() },
                                             onDoubleTap: { capture.toggleRecording() })
                             .frame(width: 58, height: 44)
-                        Button(capture.isRunning ? L("button.stop") : L("button.start")) {
-                            capture.isRunning ? capture.stop() : capture.start()
+                        Button(capture.captureBusy ? L("button.stop") : L("button.start")) {
+                            capture.captureBusy ? capture.stop() : capture.start()
                         }
                         .buttonStyle(.borderedProminent)
                     }
@@ -98,21 +101,33 @@ struct ContentView: View {
     }
 }
 
-struct DirectImagePreview: View {
-    let image: CGImage
+struct DirectImagePreview: UIViewRepresentable {
+    let layer: CALayer
     let mode: VideoDisplayMode
-
-    var body: some View {
-        let source = Image(decorative: image, scale: 1, orientation: .up).resizable()
-        Group {
-            switch mode {
-            case .fit: source.aspectRatio(contentMode: .fit)
-            case .stretch: source
-            case .fill: source.aspectRatio(contentMode: .fill).clipped()
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    func makeUIView(context: Context) -> DirectPreviewView { DirectPreviewView(content: layer) }
+    func updateUIView(_ view: DirectPreviewView, context: Context) {
+        layer.contentsGravity = mode == .fit ? .resizeAspect : mode == .fill ? .resizeAspectFill : .resize
     }
+}
+
+final class DirectPreviewView: UIView {
+    private let content: CALayer
+    init(content: CALayer) {
+        self.content = content
+        super.init(frame: .zero)
+        backgroundColor = .black
+        clipsToBounds = true
+        content.removeFromSuperlayer()
+        layer.addSublayer(content)
+    }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        content.frame = bounds
+        CATransaction.commit()
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
 struct CaptureActionButton: View {
@@ -148,17 +163,42 @@ struct SettingsView: View {
     var body: some View {
         NavigationView {
             Form {
-                Section(L("settings.capture")) {
-                    Picker(L("settings.scale"), selection: $capture.resolutionScale) {
-                        ForEach(capture.resolutionScales, id: \.self) { value in
-                            Text("\(value)%").tag(value)
+                Section("采集卡与输入模式") {
+                    Text(capture.deviceName)
+                    Button("刷新采集卡模式") { capture.refreshDevices() }
+                        .disabled(capture.captureBusy)
+                    Picker("自动模式策略", selection: $capture.capturePolicy) {
+                        Text("流畅优先").tag("smooth")
+                        Text("清晰优先").tag("quality")
+                        Text("兼容优先").tag("compatibility")
+                    }
+                    .disabled(capture.captureBusy)
+                    Picker("传输格式", selection: $capture.selectedEncoding) {
+                        Text("自动").tag("Auto")
+                        Text("MJPEG").tag("MJPEG")
+                        Text("YUYV").tag("YUYV")
+                        Text("UYVY").tag("UYVY")
+                        Text("RGB").tag("RGB")
+                    }
+                    .disabled(capture.captureBusy)
+                    .onChange(of: capture.selectedEncoding) { _ in capture.selectedModeID = "" }
+                    Picker("采集分辨率与帧率", selection: $capture.selectedModeID) {
+                        Text("自动选择").tag("")
+                        ForEach(capture.modes.filter { capture.selectedEncoding == "Auto" || $0.encoding == capture.selectedEncoding }) { mode in
+                            Text(mode.title).tag(mode.id)
                         }
                     }
-                    Text(L("settings.scale.help")).font(.caption).foregroundStyle(.secondary)
-                    Picker(L("settings.frameRate"), selection: $capture.selectedFrameRate) {
-                        ForEach(capture.frameRates, id: \.self) { value in Text(value) }
+                    .disabled(capture.captureBusy)
+                    Text("模式由采集卡实际提供。更改输入模式前请先停止采集；自动模式启动失败时会尝试其他可用模式。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if !capture.activeMode.isEmpty { Text("上次协商：\(capture.activeMode)").font(.caption) }
+                }
+                Section("预览画面") {
+                    Picker("预览分辨率比例", selection: $capture.resolutionScale) {
+                        ForEach(capture.resolutionScales, id: \.self) { value in Text("\(value)%").tag(value) }
                     }
-                    Text(L("settings.frameRate.help")).font(.caption).foregroundStyle(.secondary)
+                    Text("仅调整预览清晰度，不改变 USB 输入模式；截图和录像保留输入分辨率。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Section(L("settings.audio")) {
                     Toggle(isOn: Binding(
