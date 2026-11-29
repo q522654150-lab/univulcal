@@ -146,7 +146,7 @@ struct SettingsView: View {
     @EnvironmentObject private var capture: CaptureSessionManager
 
     var body: some View {
-        NavigationStack {
+        NavigationView {
             Form {
                 Section(L("settings.capture")) {
                     Picker(L("settings.scale"), selection: $capture.resolutionScale) {
@@ -193,6 +193,7 @@ struct SettingsView: View {
             }
             .navigationTitle(L("settings.title"))
         }
+        .navigationViewStyle(.stack)
     }
 }
 

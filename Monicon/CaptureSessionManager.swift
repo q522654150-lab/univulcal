@@ -108,12 +108,10 @@ final class CaptureSessionManager: NSObject, ObservableObject {
     func start(device: AVCaptureDevice? = nil) {
         log("capture.start", "requested; directUVC=\(usesDirectUVC)")
         if usesDirectUVC {
-            log("uvc.start", "request native resolution; fps=60")
-            directBackend.start(withWidth: 0, height: 0, fps: 60)
-            DispatchQueue.main.async {
-                self.isRunning = true
-                if self.status == "Connect a UVC capture card" { self.status = "Opening direct UVC…" }
-            }
+            log("uvc.start", "request advertised UVC modes; fps=\(selectedFrameRate)")
+            let fps: UInt = selectedFrameRate == "Auto" ? 0 : UInt(selectedFrameRate.split(separator: " ").first ?? "0") ?? 0
+            directBackend.start(withWidth: 0, height: 0, fps: fps)
+            status = "Opening direct UVC…"
             return
         }
 
@@ -359,6 +357,8 @@ extension CaptureSessionManager: MNDirectUVCBackendDelegate {
 
     func uvcBackendDidFail(_ message: String) {
         log("ERROR.uvc", message)
+        captureCardAudio.stop()
+        directImage = nil
         isRunning = false
         status = "Direct UVC failed: \(message)"
     }

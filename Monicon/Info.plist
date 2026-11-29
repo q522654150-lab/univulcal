@@ -9,7 +9,7 @@
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSRequiresIPhoneOS</key><true/>
-<key>MinimumOSVersion</key><string>16.0</string>
+<key>MinimumOSVersion</key><string>15.5</string>
 <key>NSCameraUsageDescription</key><string>Monicon uses the connected UVC capture card for video.</string>
 <key>NSMicrophoneUsageDescription</key><string>Monicon uses USB audio from the connected capture card.</string>
 <key>NSPhotoLibraryAddUsageDescription</key><string>Monicon saves screenshots and recordings from the capture card.</string>
