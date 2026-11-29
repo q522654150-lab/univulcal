@@ -45,9 +45,9 @@ jobs:
           ditto "$APP" "build/Payload/Monicon.app"
           codesign --force --deep --sign - --entitlements Monicon/MoniconUSB.entitlements "build/Payload/Monicon.app"
           cd build
-          /usr/bin/zip -qry -y Monicon-ios15.5.tipa Payload
-          unzip -l Monicon-ios15.5.tipa | grep -E "Payload/Monicon.app/Monicon$|Payload/Monicon.app/Info.plist$"
-          printf '%s\n' "1. Download the GitHub Actions artifact ZIP." "2. Unzip that outer ZIP once." "3. Install the inner Monicon-ios15.5.tipa file with TrollStore." "Do not rename the outer artifact ZIP to .tipa." > TIPA-INSTALL.txt
+          /usr/bin/zip -qry -y Monicon-0.2.0-ios15.5.tipa Payload
+          unzip -l Monicon-0.2.0-ios15.5.tipa | grep -E "Payload/Monicon.app/Monicon$|Payload/Monicon.app/Info.plist$"
+          printf '%s\n' "1. Download the GitHub Actions artifact ZIP." "2. Unzip that outer ZIP once." "3. Install the inner Monicon-0.2.0-ios15.5.tipa file with TrollStore." "Do not rename the outer artifact ZIP to .tipa." > TIPA-INSTALL.txt
 
       - name: Upload build diagnostics
         if: always()
@@ -58,7 +58,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Monicon-ios15.5-tipa
+          name: Monicon-0.2.0-ios15.5-tipa
           path: |
-            build/Monicon-ios15.5.tipa
+            build/Monicon-0.2.0-ios15.5.tipa
             build/TIPA-INSTALL.txt
