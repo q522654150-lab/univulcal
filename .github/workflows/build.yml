@@ -8,25 +8,28 @@ on:
 jobs:
   tipa:
     runs-on: macos-14
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: Prepare iOS libuvc/libusb dependencies
         run: |
-          git clone --depth 1 https://github.com/danylokos/LiveView.git /tmp/LiveView
+          git clone https://github.com/danylokos/LiveView.git /tmp/LiveView
+          git -C /tmp/LiveView checkout ebc3beccfab807b4921d1b4dff0dc84a3c23fd02
           cp -R /tmp/LiveView/Thirdparties .
 
-      - name: Build iPadOS 16 app
+      - name: Build iPadOS 15.5 app
         run: |
+          set -euo pipefail
           xcodebuild \
             -project Monicon.xcodeproj \
             -scheme Monicon \
             -sdk iphoneos \
             -configuration Release \
             -derivedDataPath build/DerivedData \
-            IPHONEOS_DEPLOYMENT_TARGET=16.0 \
+            IPHONEOS_DEPLOYMENT_TARGET=15.5 \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            build
+            build 2>&1 | tee build.log
 
       - name: Validate app bundle and package TIPA
         run: |
@@ -35,18 +38,27 @@ jobs:
           test -d "$APP"
           EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
           test -f "$APP/$EXECUTABLE"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist")" = "15.5"
+          xcrun vtool -show-build "$APP/$EXECUTABLE"
           file "$APP/$EXECUTABLE" | grep -E "Mach-O|executable"
           mkdir -p build/Payload
           ditto "$APP" "build/Payload/Monicon.app"
           codesign --force --deep --sign - --entitlements Monicon/MoniconUSB.entitlements "build/Payload/Monicon.app"
           cd build
-          /usr/bin/zip -qry -y Monicon-ios16.tipa Payload
-          unzip -l Monicon-ios16.tipa | grep -E "Payload/Monicon.app/Monicon$|Payload/Monicon.app/Info.plist$"
-          printf '%s\n' "1. Download the GitHub Actions artifact ZIP." "2. Unzip that outer ZIP once." "3. Install the inner Monicon-ios16.tipa file with TrollStore." "Do not rename the outer artifact ZIP to .tipa." > TIPA-INSTALL.txt
+          /usr/bin/zip -qry -y Monicon-ios15.5.tipa Payload
+          unzip -l Monicon-ios15.5.tipa | grep -E "Payload/Monicon.app/Monicon$|Payload/Monicon.app/Info.plist$"
+          printf '%s\n' "1. Download the GitHub Actions artifact ZIP." "2. Unzip that outer ZIP once." "3. Install the inner Monicon-ios15.5.tipa file with TrollStore." "Do not rename the outer artifact ZIP to .tipa." > TIPA-INSTALL.txt
+
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-diagnostics
+          path: build.log
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Monicon-ios16-tipa
+          name: Monicon-ios15.5-tipa
           path: |
-            build/Monicon-ios16.tipa
+            build/Monicon-ios15.5.tipa
             build/TIPA-INSTALL.txt
