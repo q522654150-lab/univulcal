@@ -171,7 +171,7 @@ final class CaptureSessionManager: NSObject, ObservableObject {
         isRecovering = false
         isRunning = false
         status = retries == 0 ? "正在打开采集卡…" : "正在重连（\(retries)/3）…"
-        directBackend.start(withModeID: selectedModeID, policy: capturePolicy, encoding: selectedEncoding, retryIndex: UInt(retries))
+        directBackend.start(withModeID: selectedModeID, policy: capturePolicy, encoding: selectedEncoding, retry: UInt(retries))
     }
 
     private func suspendCapture() {
