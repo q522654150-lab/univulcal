@@ -1,415 +1,442 @@
 import AVFoundation
 import Combine
-import CoreMedia
 import CoreGraphics
+import CoreImage
+import ImageIO
 import Photos
 import UIKit
-import CoreImage
+import UniformTypeIdentifiers
 
-enum VideoDisplayMode: String, CaseIterable, Identifiable {
-    case fit
-    case stretch
-    case fill
-
+enum InputSource: String, CaseIterable, Identifiable {
+    case usb, test, image, video
     var id: String { rawValue }
-    var localizedTitle: String { NSLocalizedString("display.\(rawValue)", comment: "") }
+    var title: String {
+        switch self { case .usb: return "USB 采集卡"; case .test: return "动态测试图"
+        case .image: return "本地图片"; case .video: return "本地视频" }
+    }
 }
-
 struct UVCMode: Codable, Identifiable {
-    let id: String
-    let width: Int
-    let height: Int
-    let fps: Double
-    let encoding: String
+    let id: String; let width: Int; let height: Int; let fps: Double; let encoding: String
     var title: String { "\(width) × \(height) · \(String(format: "%.2f", fps)) fps · \(encoding)" }
 }
-
+struct FrameCounts {
+    var received = 0, generated = 0, displayed = 0, dropped = 0, invalid = 0
+}
 final class CaptureSessionManager: NSObject, ObservableObject {
+    let preferences = ViewerPreferences()
     @Published var isRunning = false
-    @Published var status = "Connect a UVC capture card"
-    @Published var selectedResolution = "Auto"
-    @Published var selectedFrameRate = "Auto"
-    @Published var devices: [AVCaptureDevice] = []
-    // Frame updates go directly to a composited layer, without rebuilding SwiftUI every frame.
-    private(set) var directImage: CGImage?
-    let directPreviewLayer = CALayer()
-    @Published var modes: [UVCMode] = []
-    @Published var deviceName = "未连接采集卡"
-    @Published var selectedModeID = ""
-    @Published var capturePolicy = "smooth"
-    @Published var selectedEncoding = "Auto"
     @Published var isOpening = false
     @Published var isRecovering = false
+    @Published var status = "选择输入源后开始"
+    @Published var modes: [UVCMode] = []
+    @Published var deviceName = "未连接采集卡"
+    @Published var selectedModeID = "" { didSet {
+        if preferences.value.selectedModeID != selectedModeID { preferences.value.selectedModeID = selectedModeID }
+    } }
+    @Published var isImporting = false
+    private var importID = UUID()
     @Published var actualFPS = 0
     @Published var activeMode = ""
-    private let imageContext = CIContext(options: [.cacheIntermediates: false])
+    @Published var isRecording = false
+    @Published var isFinishingRecording = false
+    @Published var lastAction = ""
+    @Published var frameSize = CGSize.zero
+    @Published var lastRecordingURL: URL?
+    let directPreviewLayer = CALayer()
+    private(set) var directImage: CGImage?
+    var inputSource: InputSource { InputSource(rawValue: preferences.value.source) ?? .usb }
+    var captureBusy: Bool { isRunning || isOpening || isRecovering }
+
+    private let backend = MNDirectUVCBackend()
+    private let audio = CaptureCardAudioRouter()
+    private let local = LocalFrameSource()
+    private let recorder = CaptureRecorder()
+    private let renderQueue = DispatchQueue(label: "monicon.frames", qos: .userInitiated)
+    private let logQueue = DispatchQueue(label: "monicon.logs")
+    private let context = CIContext(options: [.cacheIntermediates: false])
+    private let gate = NSLock()
+    private var counts = FrameCounts()
+    private var pending = false
+    private var renderEnabled = false
+    private var renderToken: UInt = 0
+    private var previewScale = 100
+    private var renderSource: InputSource = .usb
     private var wantsCapture = false
     private var retries = 0
-    private var sessionEpoch: UInt = 0
-    private var recoveryWork: DispatchWorkItem?
-    private var monitorTimer: Timer?
+    private var epoch: UInt = 0
     private var beganAt = 0.0
     private var lastFrameAt = 0.0
-    private var frameCount = 0
-    private var fpsTick = CACurrentMediaTime()
-    private var activeFPS: Int32 = 60
+    private var lastFPSTime = CACurrentMediaTime()
+    private var lastFPSCount = 0
+    private var nominalFPS: Int32 = 30
+    private var recoveryWork: DispatchWorkItem?
+    private var healthTimer: Timer?
     private var observers: [NSObjectProtocol] = []
-    var captureBusy: Bool { isRunning || isOpening || isRecovering }
-    @Published var usesDirectUVC = true
-    @Published var displayMode: VideoDisplayMode = .fit {
-        didSet { if oldValue != displayMode { log("video.display", "mode=\(displayMode.rawValue)") } }
-    }
-    @Published var resolutionScale = 100 {
-        didSet { if oldValue != resolutionScale { log("video.scale", "scale=\(resolutionScale)%") } }
-    }
-    @Published var audioEnabled = true
-    @Published var isRecording = false
-    @Published var lastAction = ""
-    @Published var logMode = false
-
-    private let directBackend = MNDirectUVCBackend()
-    private let captureCardAudio = CaptureCardAudioRouter()
-    private let recorder = CaptureRecorder()
-    private var currentFrameWidth = 0
-    private var currentFrameHeight = 0
-    private var logTimer: Timer?
-    private var lastLoggedFrameSize = ""
-
-    let session = AVCaptureSession()
-    private let videoOutput = AVCaptureVideoDataOutput()
-    private let audioOutput = AVCaptureAudioDataOutput()
-    private let audioEngine = AVAudioEngine()
-    private let audioPlayer = AVAudioPlayerNode()
-    private let queue = DispatchQueue(label: "monicon.capture", qos: .userInteractive)
-
-    let resolutionScales = [25, 50, 75, 100]
-    let frameRates = ["Auto", "60 fps", "30 fps", "24 fps"]
+    private var settingsSubscription: AnyCancellable?
+    private var events: [String] = []
+    private var activeSource: InputSource = .usb
+    private var backgroundPaused = false
 
     override init() {
         super.init()
-        directBackend.delegate = self
-        refreshDevices()
-        session.sessionPreset = .high
-        videoOutput.alwaysDiscardsLateVideoFrames = true
-        videoOutput.setSampleBufferDelegate(self, queue: queue)
-        audioOutput.setSampleBufferDelegate(self, queue: queue)
-        audioEngine.attach(audioPlayer)
-        audioEngine.connect(audioPlayer, to: audioEngine.mainMixerNode, format: nil)
-        audioEngine.prepare()
-        monitorTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            self?.checkCaptureHealth()
+        backend.delegate = self
+        selectedModeID = preferences.value.selectedModeID
+        OrientationPolicy.apply(preferences.value.orientation)
+        settingsSubscription = preferences.$value.sink { [weak self] config in
+            guard let self = self else { return }
+            self.gate.lock(); self.previewScale = config.displayMode == .pixelPerfect ? 100 : config.previewScale; self.gate.unlock()
+            if config.displayMode == .pixelPerfect, let image = self.directImage {
+                self.directPreviewLayer.contents = image
+            }
+            self.local.muted = !config.audio
+            OrientationPolicy.apply(config.orientation)
         }
+        healthTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.checkHealth() }
         observers.append(NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification,
             object: nil, queue: .main) { [weak self] _ in
                 guard let self = self, self.wantsCapture else { return }
-                self.suspendCapture()
-                self.status = "已暂停，返回应用后恢复采集"
+                self.backgroundPaused = true
+                self.suspend()
+                self.status = "已暂停，返回应用后恢复"
             })
         observers.append(NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification,
             object: nil, queue: .main) { [weak self] _ in
-                guard let self = self, self.wantsCapture, !self.isRunning, !self.isOpening else { return }
-                self.openDirectCapture()
+                guard let self = self, self.backgroundPaused, self.wantsCapture else { return }
+                self.backgroundPaused = false; self.openSource()
             })
-        log("manager", "ready")
+        log("app", "ready 0.3.0; source=\(inputSource.rawValue)")
     }
-
-    func setLogMode(_ enabled: Bool) {
-        logMode = enabled
-        logTimer?.invalidate()
-        logTimer = nil
-        if enabled {
-            logTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-                self?.log("heartbeat", "ok")
-            }
-            log("log.mode", "enabled; file=Documents/monicon.log")
-        }
+    private var documents: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
+    private var importedURL: URL? {
+        let name = inputSource == .image ? preferences.value.imageFilename : preferences.value.videoFilename
+        guard !name.isEmpty, name == (name as NSString).lastPathComponent else { return nil }
+        let url = documents.appendingPathComponent("ImportedMedia").appendingPathComponent(name)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
-
-    private func log(_ section: String, _ message: String) {
-        let isError = section.hasPrefix("ERROR") || message.hasPrefix("ERROR")
-        guard logMode || isError else { return }
-        let level = isError ? "error" : "log"
-        let line = "[Monicon][\(level)][\(section)] \(message)"
-        print(line)
-        do {
-            let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            let url = documents.appendingPathComponent("monicon.log")
-            let data = (line + "\n").data(using: .utf8) ?? Data()
-            if FileManager.default.fileExists(atPath: url.path) {
-                let handle = try FileHandle(forWritingTo: url)
-                try handle.seekToEnd()
-                try handle.write(contentsOf: data)
-                try handle.close()
-            } else {
-                try data.write(to: url, options: .atomic)
-            }
-        } catch {
-            print("[Monicon][error][log.file] \(error.localizedDescription)")
-        }
+    func selectInput(_ source: InputSource) {
+        importID = UUID(); isImporting = false
+        if captureBusy { stop() }
+        preferences.value.source = source.rawValue
+        directImage = nil; directPreviewLayer.contents = nil; frameSize = .zero; activeMode = ""
+        preferences.resetView()
+        status = source == .usb ? "连接采集卡后开始" : "\(source.title)已选择"
+        if source == .usb { refreshDevices() }
     }
-
     func refreshDevices() {
-        if usesDirectUVC {
-            guard !isOpening, !isRecovering else { return }
-            directBackend.refreshModes()
-        } else {
-            devices = AVCaptureDevice.devices(for: .video)
-        }
+        guard inputSource == .usb, !captureBusy else { return }
+        status = "正在读取采集卡模式…"; backend.refreshModes()
     }
-
-    private func openDirectCapture() {
+    func start() {
+        guard !captureBusy, !isImporting else { return }
+        wantsCapture = true; retries = 0
+        backgroundPaused = UIApplication.shared.applicationState == .background
+        if !backgroundPaused { openSource() }
+    }
+    private func openSource() {
         guard wantsCapture, UIApplication.shared.applicationState != .background else { return }
-        recoveryWork?.cancel()
-        recoveryWork = nil
-        sessionEpoch &+= 1
-        beganAt = CACurrentMediaTime()
-        lastFrameAt = 0
-        frameCount = 0
-        actualFPS = 0
-        fpsTick = beganAt
-        isOpening = true
-        isRecovering = false
-        isRunning = false
-        status = retries == 0 ? "正在打开采集卡…" : "正在重连（\(retries)/3）…"
-        directBackend.start(withModeID: selectedModeID, policy: capturePolicy, encoding: selectedEncoding, retry: UInt(retries))
-    }
-
-    private func suspendCapture() {
-        sessionEpoch &+= 1
-        recoveryWork?.cancel()
-        recoveryWork = nil
-        directBackend.stop()
-        captureCardAudio.stop()
-        if isRecording { finishRecording() }
-        isOpening = false
-        isRecovering = false
-        isRunning = false
-        actualFPS = 0
-        directImage = nil
-        directPreviewLayer.contents = nil
-        UIApplication.shared.isIdleTimerDisabled = false
-    }
-
-    private func recoverCapture(_ reason: String) {
-        guard wantsCapture else { return }
-        log("ERROR.recovery", reason)
-        suspendCapture()
-        guard retries < 3 else {
-            wantsCapture = false
-            status = "\(reason)；已停止自动重试，请检查连接后重新开始"
-            return
+        recoveryWork?.cancel(); recoveryWork = nil
+        epoch &+= 1
+        let token = epoch
+        activeSource = inputSource
+        gate.lock()
+        renderToken = token; renderEnabled = true; renderSource = activeSource; counts = FrameCounts()
+        gate.unlock()
+        beganAt = CACurrentMediaTime(); lastFrameAt = 0
+        lastFPSTime = beganAt; lastFPSCount = 0; actualFPS = 0
+        isOpening = true; isRecovering = false; isRunning = false
+        activeMode = ""; frameSize = .zero; directImage = nil; directPreviewLayer.contents = nil
+        UIApplication.shared.isIdleTimerDisabled = true
+        log("source.start", activeSource.rawValue)
+        let delivery: LocalFrameDelivery = { [weak self] hostTime, generator in
+            self?.submit(hostTime: hostTime, token: token, generator: generator)
         }
-        retries += 1
-        isRecovering = true
-        status = "\(reason)；2 秒后重连（\(retries)/3）"
-        let epoch = sessionEpoch
-        let work = DispatchWorkItem { [weak self] in
-            guard let self = self, self.wantsCapture, self.sessionEpoch == epoch else { return }
-            self.openDirectCapture()
-        }
-        recoveryWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
-    }
-
-    private func checkCaptureHealth() {
-        guard wantsCapture, !isRecovering else { return }
-        let now = CACurrentMediaTime()
-        if isOpening && now - beganAt > 10 {
-            recoverCapture("打开采集卡超时")
-        } else if isRunning && lastFrameAt == 0 && now - beganAt > 6 {
-            recoverCapture("USB 已打开，但未收到可解码画面；请检查 HDMI 信号")
-        } else if isRunning && lastFrameAt > 0 && now - lastFrameAt > 4 {
-            recoverCapture("画面中断或采集卡已断开")
-        }
-        let elapsed = now - fpsTick
-        if elapsed >= 1 {
-            actualFPS = Int((Double(frameCount) / elapsed).rounded())
-            frameCount = 0
-            fpsTick = now
-        }
-    }
-
-    func start(device: AVCaptureDevice? = nil) {
-        log("capture.start", "requested; directUVC=\(usesDirectUVC)")
-        if usesDirectUVC {
-            guard !captureBusy else { return }
-            wantsCapture = true
-            retries = 0
-            openDirectCapture()
-            return
-        }
-
-        queue.async {
-            self.session.beginConfiguration()
-            defer { self.session.commitConfiguration() }
-            self.session.inputs.forEach { self.session.removeInput($0) }
-            self.session.outputs.forEach { self.session.removeOutput($0) }
-            let videoDevice = device ?? self.devices.first
-            guard let videoDevice,
-                  let videoInput = try? AVCaptureDeviceInput(device: videoDevice),
-                  self.session.canAddInput(videoInput) else {
-                DispatchQueue.main.async { self.status = "No compatible UVC video input" }
-                return
-            }
-            self.session.addInput(videoInput)
-            if let audioDevice = AVCaptureDevice.devices(for: .audio).first,
-               let audioInput = try? AVCaptureDeviceInput(device: audioDevice),
-               self.session.canAddInput(audioInput) {
-                self.session.addInput(audioInput)
-            }
-            if self.session.canAddOutput(self.videoOutput) { self.session.addOutput(self.videoOutput) }
-            if self.session.canAddOutput(self.audioOutput) { self.session.addOutput(self.audioOutput) }
-            self.applyFormat(to: videoDevice)
-            self.session.startRunning()
-            if self.audioEnabled {
-                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .gameChat, options: [.allowBluetooth, .defaultToSpeaker])
-                try? AVAudioSession.sharedInstance().setActive(true)
-                try? self.audioEngine.start()
-                self.audioPlayer.play()
-            }
-            DispatchQueue.main.async {
-                self.isRunning = true
-                self.status = self.audioEnabled ? "Live • capture-card audio only" : "Live • audio off"
-            }
-        }
-    }
-
-    func stop() {
-        log("capture.stop", "requested")
-        if isRecording { finishRecording() }
-        if usesDirectUVC {
-            wantsCapture = false
-            suspendCapture()
-            status = "已停止"
-            return
-        }
-        queue.async {
-            self.session.stopRunning()
-            self.audioPlayer.stop()
-            self.audioEngine.stop()
-            DispatchQueue.main.async {
-                self.isRunning = false
-                self.status = "Stopped"
-            }
-        }
-    }
-
-    func setAudioEnabled(_ enabled: Bool) {
-        log("audio.toggle", "enabled=\(enabled)")
-        audioEnabled = enabled
-        guard isRunning else { return }
-        if enabled {
-            do {
-                if usesDirectUVC { try captureCardAudio.start() }
-                else {
-                    try AVAudioSession.sharedInstance().setActive(true)
-                    try audioEngine.start()
-                    audioPlayer.play()
+        switch activeSource {
+        case .usb:
+            status = retries == 0 ? "正在打开采集卡…" : "正在重连（\(retries)/3）…"
+            backend.start(withModeID: selectedModeID, policy: preferences.value.policy,
+                          encoding: preferences.value.encoding, retry: UInt(retries))
+        case .test:
+            nominalFPS = Int32(preferences.value.testFPS)
+            activeMode = "\(preferences.value.testWidth) × \(preferences.value.testWidth * 9 / 16) · 目标 \(nominalFPS) FPS"
+            local.startTest(width: preferences.value.testWidth, fps: Int(nominalFPS), delivery: delivery)
+            isOpening = false; isRunning = true; status = "动态测试图运行中"
+        case .image:
+            guard let url = importedURL else { sourceFailed("请先导入一张图片"); return }
+            renderQueue.async { [weak self] in
+                let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 4096]
+                let source = CGImageSourceCreateWithURL(url as CFURL, nil)
+                let image = source.flatMap { CGImageSourceCreateThumbnailAtIndex($0, 0, options as CFDictionary) }
+                DispatchQueue.main.async {
+                    guard let self = self, self.wantsCapture, self.epoch == token else { return }
+                    guard let image = image else { self.sourceFailed("无法读取图片，请重新导入"); return }
+                    self.nominalFPS = 30
+                    self.local.startStill(image, delivery: delivery)
+                    self.isOpening = false; self.isRunning = true; self.status = "本地图片已打开"
                 }
-                status = "Live • capture-card audio only"
-            } catch {
-                log("ERROR.audio.toggle", error.localizedDescription)
-                audioEnabled = false
-                status = "USB video live • capture-card audio unavailable"
             }
-        } else {
-            if usesDirectUVC {
-                captureCardAudio.stop()
-            } else {
-                audioPlayer.stop()
-                audioEngine.stop()
-            }
-            status = "Live • audio off"
+        case .video:
+            guard let url = importedURL else { sourceFailed("请先导入一个视频"); return }
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+            try? AVAudioSession.sharedInstance().setActive(true)
+            local.muted = !preferences.value.audio; nominalFPS = 30
+            local.startVideo(url: url, loop: preferences.value.loopVideo, delivery: delivery,
+                ended: { [weak self] in
+                    guard let self = self, self.epoch == token else { return }
+                    self.stop(); self.status = "视频播放完毕"
+                }, failed: { [weak self] message in
+                    guard let self = self, self.epoch == token else { return }; self.sourceFailed(message)
+                })
+            isOpening = false; isRunning = true; status = "正在读取本地视频…"
         }
     }
-
-    func toggleRecording() {
-        log("recording.toggle", "isRecording=\(isRecording)")
-        if isRecording {
-            finishRecording()
-            return
+    func stop() {
+        wantsCapture = false; backgroundPaused = false; suspend(); status = "已停止"
+    }
+    private func suspend() {
+        epoch &+= 1
+        gate.lock(); renderEnabled = false; renderToken = epoch; gate.unlock()
+        recoveryWork?.cancel(); recoveryWork = nil
+        local.stop(); backend.stop(); audio.stop()
+        if isRecording { finishRecording() }
+        isRunning = false; isOpening = false; isRecovering = false; actualFPS = 0
+        UIApplication.shared.isIdleTimerDisabled = false
+        log("source.stop", activeSource.rawValue)
+    }
+    private func sourceFailed(_ message: String) {
+        wantsCapture = false; suspend(); status = message; log("ERROR.source", message)
+    }
+    private func recover(_ reason: String) {
+        guard wantsCapture else { return }
+        log("ERROR.usb", reason); suspend()
+        guard retries < 3 else { wantsCapture = false; status = "\(reason)；已停止重试，请检查连接后开始"; return }
+        retries += 1; isRecovering = true; status = "\(reason)；2 秒后重连（\(retries)/3）"
+        let token = epoch
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.wantsCapture, self.epoch == token else { return }; self.openSource()
         }
-        guard currentFrameWidth > 0, currentFrameHeight > 0 else {
-            lastAction = "等待第一帧后才能录制"
-            return
+        recoveryWork = work; DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+    }
+    private func checkHealth() {
+        let now = CACurrentMediaTime()
+        gate.lock(); let snapshot = counts; gate.unlock()
+        if now - lastFPSTime >= 1 {
+            actualFPS = isRunning ? Int((Double(snapshot.displayed - lastFPSCount) / (now - lastFPSTime)).rounded()) : 0
+            lastFPSCount = snapshot.displayed; lastFPSTime = now
         }
+        guard wantsCapture, !isRecovering, !backgroundPaused else { return }
+        if activeSource == .usb {
+            if isOpening && now - beganAt > 10 { recover("打开采集卡超时") }
+            else if isRunning && lastFrameAt == 0 && now - beganAt > 6 { recover("USB 已打开但没有可解码画面") }
+            else if isRunning && lastFrameAt > 0 && now - lastFrameAt > 4 { recover("画面中断或采集卡断开") }
+        } else if lastFrameAt == 0 && now - beganAt > 15 {
+            sourceFailed("未能读取本地画面，请检查文件格式")
+        }
+    }
+    private func submit(hostTime: Double, token: UInt, generator: @escaping FrameGenerator) {
+        gate.lock()
+        guard renderEnabled, renderToken == token else { gate.unlock(); return }
+        counts.received += 1
+        guard !pending else { counts.dropped += 1; gate.unlock(); return }
+        pending = true; let scale = previewScale; gate.unlock()
+        renderQueue.async { [weak self] in
+            guard let self = self else { return }
+            autoreleasepool {
+                guard let image = generator() else {
+                    self.gate.lock(); self.counts.invalid += 1; self.pending = false; self.gate.unlock(); return
+                }
+                self.gate.lock(); let valid = self.renderEnabled && self.renderToken == token
+                if valid { self.counts.generated += 1 }; self.gate.unlock()
+                guard valid else { self.gate.lock(); self.pending = false; self.gate.unlock(); return }
+                var preview = image
+                if scale < 100 {
+                    let factor = CGFloat(max(25, scale)) / 100
+                    let ci = CIImage(cgImage: image).transformed(by: CGAffineTransform(scaleX: factor, y: factor))
+                    if let scaled = self.context.createCGImage(ci, from: ci.extent.integral) { preview = scaled }
+                }
+                DispatchQueue.main.async {
+                    defer { self.gate.lock(); self.pending = false; self.gate.unlock() }
+                    guard self.wantsCapture, self.epoch == token else { return }
+                    self.lastFrameAt = CACurrentMediaTime()
+                    self.directImage = image
+                    let size = CGSize(width: image.width, height: image.height)
+                    if self.frameSize != size {
+                        self.frameSize = size
+                        self.log("frame.size", "\(image.width)x\(image.height)")
+                    }
+                    if self.activeMode.isEmpty { self.activeMode = "\(image.width) × \(image.height)" }
+                    let status = "\(self.activeSource.title) · \(self.activeMode)"
+                    if self.status != status { self.status = status }
+                    CATransaction.begin(); CATransaction.setDisableActions(true)
+                    self.directPreviewLayer.contents = preview
+                    CATransaction.commit()
+                    self.gate.lock(); self.counts.displayed += 1; self.gate.unlock()
+                    if self.isRecording { self.recorder.append(image: image, hostTime: hostTime) }
+                }
+            }
+        }
+    }
+    func importMedia(_ url: URL) {
+        if captureBusy { stop() }
+        importID = UUID(); let requestID = importID
+        isImporting = true; lastAction = "正在导入…"
+        let access = url.startAccessingSecurityScopedResource()
+        let directory = documents.appendingPathComponent("ImportedMedia", isDirectory: true)
         do {
-            try recorder.start(width: currentFrameWidth, height: currentFrameHeight,
-                               fps: activeFPS)
-            isRecording = true
-            lastAction = "录制中"
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let type = (try? url.resourceValues(forKeys: [.contentTypeKey]).contentType) ?? UTType(filenameExtension: url.pathExtension)
+            let isVideo = type?.conforms(to: .movie) == true
+            guard isVideo || type?.conforms(to: .image) == true else { throw Self.error("请选择图片或视频文件") }
+            let name = UUID().uuidString + "." + url.pathExtension.lowercased()
+            let destination = directory.appendingPathComponent(name)
+            // Copy while the file provider's access scope is held; release only after the copy completes.
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    try FileManager.default.copyItem(at: url, to: destination)
+                    DispatchQueue.main.async {
+                        guard let self = self, self.importID == requestID else { return }
+                        if isVideo { self.preferences.value.videoFilename = name }
+                        else { self.preferences.value.imageFilename = name }
+                        self.isImporting = false
+                        self.selectInput(isVideo ? .video : .image)
+                        self.lastAction = "导入完成"; self.start()
+                    }
+                } catch { DispatchQueue.main.async {
+                    guard let self = self, self.importID == requestID else { return }
+                    self.isImporting = false; self.lastAction = "导入失败：\(error.localizedDescription)"
+                } }
+            }
         } catch {
-            lastAction = "录制启动失败"
+            if access { url.stopAccessingSecurityScopedResource() }; isImporting = false; lastAction = error.localizedDescription
         }
     }
-
+    func setAudioEnabled(_ enabled: Bool) {
+        preferences.value.audio = enabled; local.muted = !enabled
+        guard activeSource == .usb, isRunning else { return }
+        if enabled { startUSBAudio() } else { audio.stop() }
+    }
+    private func startUSBAudio() {
+        guard AVAudioSession.sharedInstance().recordPermission == .granted else {
+            AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
+                DispatchQueue.main.async {
+                    guard let self = self, self.isRunning, self.activeSource == .usb, self.preferences.value.audio else { return }
+                    if granted { self.startUSBAudio() } else { self.lastAction = "视频可用；USB 声音权限未开启" }
+                }
+            }
+            return
+        }
+        do { try audio.start() }
+        catch { lastAction = "视频可用；USB 声音不可用"; log("ERROR.audio", error.localizedDescription) }
+    }
+    func toggleRecording() {
+        if isRecording { finishRecording(); return }
+        guard !isFinishingRecording, isRunning, let image = directImage else { lastAction = "等待画面后才能录制"; return }
+        do {
+            try recorder.start(width: image.width, height: image.height, fps: nominalFPS,
+                hostTime: CACurrentMediaTime(), directory: documents.appendingPathComponent("Recordings"))
+            isRecording = true; lastAction = "录像中（无音频）"; log("recording", "started with host-clock timestamps")
+        } catch { lastAction = "录像启动失败：\(error.localizedDescription)"; log("ERROR.recording", error.localizedDescription) }
+    }
     private func finishRecording() {
         guard isRecording else { return }
-        isRecording = false
-        recorder.finish { [weak self] url in
-            self?.lastAction = url == nil ? "录制失败" : "录制已保存到照片"
-        }
-    }
-
-    func takeScreenshot() {
-        log("screenshot", "requested")
-        guard let directImage else {
-            lastAction = "暂无画面可截图"
-            return
-        }
-        let image = UIImage(cgImage: directImage)
-        PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] permission in
-            guard permission == .authorized || permission == .limited else {
-                DispatchQueue.main.async { self?.lastAction = "照片权限未开启" }
-                return
-            }
-            PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.creationRequestForAsset(from: image)
-            } completionHandler: { _, error in
-                DispatchQueue.main.async {
-                    self?.lastAction = error == nil ? "截图已保存到照片" : "截图保存失败"
+        isRecording = false; isFinishingRecording = true; lastAction = "正在完成录像…"
+        recorder.finish(hostTime: CACurrentMediaTime()) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                switch result {
+                case .failure(let error):
+                    self.isFinishingRecording = false; self.lastAction = "录像失败：\(error.localizedDescription)"
+                    self.log("ERROR.recording", error.localizedDescription)
+                case .success(let url):
+                    self.lastRecordingURL = url
+                    self.saveVideoToPhotos(url)
                 }
             }
         }
     }
-
-    func applyFormat(to device: AVCaptureDevice) {
-        guard selectedResolution != "Auto" || selectedFrameRate != "Auto" else { return }
-        let width = selectedResolution == "1920 × 1080" ? 1920 : selectedResolution == "1280 × 720" ? 1280 : 720
-        let height = selectedResolution == "1920 × 1080" ? 1080 : selectedResolution == "1280 × 720" ? 720 : 480
-        let fps = selectedFrameRate == "60 fps" ? 60.0 : selectedFrameRate == "30 fps" ? 30.0 : 24.0
-        guard let format = device.formats.first(where: { f in
-            let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
-            return d.width == width && d.height == height && f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= fps }
-        }) else { return }
-        try? device.lockForConfiguration()
-        device.activeFormat = format
-        device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
-        device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
-        device.unlockForConfiguration()
-    }
-}
-
-extension CaptureSessionManager: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
-    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard output === audioOutput,
-              let description = CMSampleBufferGetFormatDescription(sampleBuffer) else { return }
-        let format = AVAudioFormat(cmAudioFormatDescription: description)
-        guard let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(sampleBuffer.numSamples)) else { return }
-        pcm.frameLength = AVAudioFrameCount(sampleBuffer.numSamples)
-        var size = 0
-        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sampleBuffer, bufferListSizeNeededOut: &size, bufferListOut: nil, bufferListSize: 0, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: nil)
-        let raw = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: MemoryLayout<AudioBufferList>.alignment)
-        defer { raw.deallocate() }
-        let list = raw.assumingMemoryBound(to: AudioBufferList.self)
-        guard CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sampleBuffer, bufferListSizeNeededOut: &size, bufferListOut: list, bufferListSize: size, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: nil) == noErr else { return }
-        let source = UnsafeMutableAudioBufferListPointer(list)
-        let destination = UnsafeMutableAudioBufferListPointer(pcm.mutableAudioBufferList)
-        for index in 0..<min(source.count, destination.count) {
-            guard let sourceData = source[index].mData, let destinationData = destination[index].mData else { continue }
-            memcpy(destinationData, sourceData, min(Int(source[index].mDataByteSize), Int(destination[index].mDataByteSize)))
+    private func saveVideoToPhotos(_ url: URL) {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] permission in
+            guard permission == .authorized || permission == .limited else {
+                DispatchQueue.main.async { self?.isFinishingRecording = false; self?.lastAction = "录像已保存到文件；照片权限未开启" }; return
+            }
+            PHPhotoLibrary.shared().performChanges({ PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url) }) { success, error in
+                DispatchQueue.main.async {
+                    self?.isFinishingRecording = false
+                    self?.lastAction = success ? "录像已保存到照片和文件（无音频）" : "录像已保存到文件；照片写入失败"
+                    if let error = error { self?.log("ERROR.photos", error.localizedDescription) }
+                }
+            }
         }
-        audioPlayer.scheduleBuffer(pcm)
+    }
+    func takeScreenshot() {
+        guard let cg = directImage else { lastAction = "暂无画面可截图"; return }
+        let image = UIImage(cgImage: cg)
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] permission in
+            guard permission == .authorized || permission == .limited else {
+                DispatchQueue.main.async { self?.lastAction = "照片权限未开启" }; return
+            }
+            PHPhotoLibrary.shared().performChanges({ PHAssetChangeRequest.creationRequestForAsset(from: image) }) { success, error in
+                DispatchQueue.main.async {
+                    self?.lastAction = success ? "原始画面截图已保存" : "截图保存失败"
+                    if let error = error { self?.log("ERROR.photos", error.localizedDescription) }
+                }
+            }
+        }
+    }
+    func diagnosticsText() -> String {
+        gate.lock(); let snapshot = counts; gate.unlock()
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let config = preferences.value
+        return """
+        univulcal 诊断报告
+        日期：\(ISO8601DateFormatter().string(from: Date()))
+        应用：\(version)；系统：\(UIDevice.current.systemVersion)；设备：\(UIDevice.current.model)
+        选择输入：\(inputSource.title)；活动输入：\(activeSource.title)
+        状态：\(status)
+        设备：\(deviceName)
+        选择模式：\(selectedModeID.isEmpty ? "自动" : selectedModeID)
+        实际模式：\(activeMode)
+        模式策略：\(config.policy)；格式：\(config.encoding)
+        画面：\(Int(frameSize.width))x\(Int(frameSize.height))；预览：\(config.previewScale)%
+        显示模式：\(config.displayMode.rawValue)；缩放：\(config.zoom)；旋转：\(config.rotation * 90)°
+        镜像：H=\(config.mirrorX), V=\(config.mirrorY)；方向锁定：\(config.orientation)
+        共用入口收到：\(snapshot.received)；生成/解码成功：\(snapshot.generated)；显示：\(snapshot.displayed)
+        处理忙跳过：\(snapshot.dropped)；无效画面：\(snapshot.invalid)；显示 FPS：\(actualFPS)
+        USB 重连次数：\(retries)/3；设备报告的模式数：\(modes.count)
+        录像：\(isRecording ? "进行中" : "停止")；音轨：当前版本不录音频
+        说明：以上统计位于应用共用画面入口，不代表 USB 全部原始包、端到端延迟或硬件兼容性结论。
+
+        设备可用模式：
+        \(modes.map(\.title).joined(separator: "\n"))
+
+        最近事件（最多 200 条）：
+        \(events.joined(separator: "\n"))
+        """
+    }
+    func exportDiagnostics() -> URL? {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("univulcal-diagnostics-\(UUID().uuidString).txt")
+        do { try diagnosticsText().write(to: url, atomically: true, encoding: .utf8); return url }
+        catch { lastAction = "导出失败：\(error.localizedDescription)"; return nil }
+    }
+    func log(_ section: String, _ message: String) {
+        let line = "\(ISO8601DateFormatter().string(from: Date())) [\(section)] \(message)"
+        events.append(line); if events.count > 200 { events.removeFirst(events.count - 200) }
+        guard preferences.value.logMode || section.hasPrefix("ERROR") else { return }
+        let url = documents.appendingPathComponent("monicon.log")
+        logQueue.async {
+            guard let data = (line + "\n").data(using: .utf8) else { return }
+            do {
+                if FileManager.default.fileExists(atPath: url.path) {
+                    let handle = try FileHandle(forWritingTo: url); defer { try? handle.close() }
+                    if (try handle.seekToEnd()) > 1_048_576 { try handle.truncate(atOffset: 0); try handle.seek(toOffset: 0) }
+                    try handle.write(contentsOf: data)
+                } else { try data.write(to: url) }
+            } catch { print("Diagnostic log write failed: \(error)") }
+        }
+    }
+    private static func error(_ message: String) -> NSError {
+        NSError(domain: "MoniconInput", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 }
 
@@ -418,78 +445,35 @@ extension CaptureSessionManager: MNDirectUVCBackendDelegate {
         guard let data = json.data(using: .utf8), let found = try? JSONDecoder().decode([UVCMode].self, from: data) else { return }
         modes = found.sorted { a, b in
             if a.width * a.height != b.width * b.height { return a.width * a.height > b.width * b.height }
-            if a.fps != b.fps { return a.fps > b.fps }
-            return a.encoding < b.encoding
+            if a.fps != b.fps { return a.fps > b.fps }; return a.encoding < b.encoding
         }
         deviceName = name
-        if !captureBusy { status = found.isEmpty ? "采集卡未提供可用的 MJPEG/YUYV/UYVY/RGB 模式" : "已找到 \(found.count) 个采集模式" }
+        if inputSource == .usb && !captureBusy { status = "已找到 \(found.count) 个采集模式" }
+        log("usb.modes", "device=\(name); count=\(found.count)")
     }
-
-    func uvcBackendDidSelectModeID(_ modeID: String) {
-        activeMode = modes.first(where: { $0.id == modeID })?.title ?? modeID
-    }
-
+    func uvcBackendDidSelectModeID(_ modeID: String) { activeMode = modes.first { $0.id == modeID }?.title ?? modeID }
     func uvcBackendDidStart(withWidth width: UInt, height: UInt, fps: UInt) {
-        guard wantsCapture else { directBackend.stop(); return }
-        isOpening = false
-        isRunning = true
-        beganAt = CACurrentMediaTime()
-        activeFPS = Int32(max(1, fps))
+        guard wantsCapture, activeSource == .usb else { backend.stop(); return }
+        isOpening = false; isRunning = true; beganAt = CACurrentMediaTime(); nominalFPS = Int32(max(1, fps))
         if activeMode.isEmpty { activeMode = "\(width) × \(height) · \(fps) fps" }
-        UIApplication.shared.isIdleTimerDisabled = true
-        status = lastFrameAt > 0 ? "正在采集 · \(activeMode)" : "USB 已打开，等待第一帧…"
-        log("uvc.ready", activeMode)
-        // Audio failure must never prevent USB video from starting.
-        if audioEnabled {
-            do { try captureCardAudio.start() }
-            catch { log("ERROR.audio", error.localizedDescription) }
-        }
+        status = "USB 已打开，等待第一帧…"; log("usb.open", activeMode)
+        if preferences.value.audio { startUSBAudio() }
     }
-
     func uvcBackendDidReceiveRGB(_ rgb: Data, width: UInt, height: UInt) {
-        // Called on the bounded serial frame queue, not the UI thread.
-        let sourceWidth = Int(width), sourceHeight = Int(height)
-        guard sourceWidth > 0, sourceHeight > 0, sourceWidth <= 4096, sourceHeight <= 2160,
-              rgb.count >= sourceWidth * sourceHeight * 3 else { return }
-        let snapshot: (UInt, Int, Bool) = DispatchQueue.main.sync {
-            (sessionEpoch, resolutionScale, wantsCapture)
-        }
-        guard snapshot.2, let provider = CGDataProvider(data: rgb as CFData),
-              let image = CGImage(width: sourceWidth, height: sourceHeight, bitsPerComponent: 8,
-                bitsPerPixel: 24, bytesPerRow: sourceWidth * 3, space: CGColorSpaceCreateDeviceRGB(),
+        gate.lock(); let token = renderToken, enabled = renderEnabled && renderSource == .usb; gate.unlock()
+        guard enabled, width > 0, height > 0, width <= 4096, height <= 2160,
+              rgb.count >= Int(width * height * 3) else { return }
+        submit(hostTime: CACurrentMediaTime(), token: token) {
+            guard let provider = CGDataProvider(data: rgb as CFData) else { return nil }
+            return CGImage(width: Int(width), height: Int(height), bitsPerComponent: 8, bitsPerPixel: 24,
+                bytesPerRow: Int(width) * 3, space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue), provider: provider,
-                decode: nil, shouldInterpolate: true, intent: .defaultIntent) else { return }
-        let scale = CGFloat(max(25, min(100, snapshot.1))) / 100
-        var previewImage = image
-        if scale < 1 {
-            let scaled = CIImage(cgImage: image).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            if let result = imageContext.createCGImage(scaled, from: scaled.extent.integral) { previewImage = result }
-        }
-        // Synchronous publication bounds both processing and display to one pending frame.
-        DispatchQueue.main.sync {
-            guard wantsCapture, sessionEpoch == snapshot.0, isRunning || isOpening else { return }
-            if lastFrameAt == 0 { status = "正在采集 · \(activeMode)" }
-            lastFrameAt = CACurrentMediaTime()
-            frameCount += 1
-            currentFrameWidth = sourceWidth
-            currentFrameHeight = sourceHeight
-            directImage = image
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            directPreviewLayer.contents = previewImage
-            CATransaction.commit()
-            // Keep recording dimensions independent of preview scale.
-            if isRecording { recorder.append(rgb: rgb, width: sourceWidth, height: sourceHeight) }
+                decode: nil, shouldInterpolate: true, intent: .defaultIntent)
         }
     }
-
     func uvcBackendDidFail(_ message: String) {
-        if wantsCapture { recoverCapture(message) }
-        else {
-            modes = []
-            deviceName = "未连接采集卡"
-            status = message
-            log("ERROR.uvc", message)
-        }
+        guard inputSource == .usb else { return }
+        if wantsCapture { recover(message) }
+        else { modes = []; deviceName = "未连接采集卡"; status = message; log("ERROR.usb", message) }
     }
 }
